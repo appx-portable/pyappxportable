@@ -23,7 +23,10 @@ TOOLS_ASSET = "appx-portable-winrt-tools.zip"
 INTEROP_ASSEMBLY = "AppxPortable.WinRT.Interop.dll"
 # Built by the release against the whole Windows SDK; games reference them by name.
 RUNTIME_ASSEMBLIES = ("System.Runtime.WindowsRuntime.dll", "Windows.dll")
+# Releases since 2026-11-02 also ship the CLR-redirected XAML structs' facade.
+XAML_FACADE = "System.Runtime.WindowsRuntime.UI.Xaml.dll"
 PREBUILT = sorted(RUNTIME_ASSEMBLIES + (INTEROP_ASSEMBLY,))
+PREBUILT_SETS = (PREBUILT, sorted(RUNTIME_ASSEMBLIES + (INTEROP_ASSEMBLY, XAML_FACADE)))
 STAGED_RECORD = "staged.json"
 
 
@@ -111,7 +114,56 @@ def discover_components(game: Path) -> List[Path]:
                 f"Component projection name is ambiguous: {metadata.stem}"
             )
         found[key] = metadata
+    add_unlisted_components(root, found)
     return sorted(found.values())
+
+
+def add_unlisted_components(root: Path, found: dict) -> None:
+    """Interface-only components (Unity's BridgeInterface) declare no class.
+
+    The manifest omits them; their metadata still sits beside the native DLL.
+    """
+    for metadata in root.iterdir():
+        if metadata.suffix.casefold() != ".winmd" or not metadata.is_file():
+            continue
+        native = package_path(root, (metadata.stem + ".dll",))
+        key = metadata.stem.casefold()
+        if key in found or native is None or not native.is_file():
+            continue
+        if not pe_info(native).managed:
+            found[key] = metadata
+
+
+def dependency_order(metadata) -> list:
+    """Components after the ones they reference, as (source, dependencies).
+
+    A WinMD names each assembly it references in its string heap.
+    """
+    contents = {source: source.read_bytes() for source in metadata}
+    depends = {
+        source: [
+            other
+            for other in metadata
+            if other != source and b"\0" + other.stem.encode() + b"\0" in data
+        ]
+        for source, data in contents.items()
+    }
+    ordered, visiting = [], set()
+
+    def visit(source):
+        if source in ordered:
+            return
+        if source in visiting:
+            raise InstallError(f"Component references form a cycle: {source.stem}")
+        visiting.add(source)
+        for other in depends[source]:
+            visit(other)
+        visiting.discard(source)
+        ordered.append(source)
+
+    for source in sorted(metadata):
+        visit(source)
+    return [(source, depends[source]) for source in ordered]
 
 
 def tool_archive(tag: Optional[str], build: Optional[Path]) -> bytes:
@@ -140,7 +192,7 @@ def unpack_tools(data: bytes, destination: Path) -> dict:
             prebuilt = manifest.get("prebuilt", [])
             if schema >= 2 and not interop_sources:
                 raise ValueError("tool manifest is missing its shared interop contract")
-            if (schema == 3) != (prebuilt == PREBUILT):
+            if (schema == 3) != (sorted(prebuilt) in PREBUILT_SETS):
                 raise ValueError(
                     "tool manifest prebuilt assemblies do not match its schema"
                 )
@@ -196,50 +248,89 @@ def mono_directory(wine: Path) -> Path:
     return candidates[0]
 
 
-def component_commands(windows, work: Path, source: Path, manifest: dict):
-    """Generator and compiler arguments projecting one component against the shipped Windows.dll."""
+def component_commands(
+    windows, work: Path, source: Path, manifest: dict, references=()
+):
+    """Generator and compiler arguments projecting one component.
+
+    It projects against the shipped Windows.dll and the projections of the
+    components it references.
+    """
     generated = work / (source.stem + ".generated.cs")
-    shipped = windows(work / "Windows.dll")
+    shipped = [windows(work / "Windows.dll")] + [windows(r) for r in references]
     generator = [
         windows(work / "generator.exe"),
         "--component",
         windows(source),
         windows(generated),
-        "--reference",
-        shipped,
     ]
+    for reference in shipped:
+        generator += ["--reference", reference]
     compiler = (
         [
             "/target:library",
             "/define:APPX_PORTABLE_INTEROP",
             "/r:" + windows(work / INTEROP_ASSEMBLY),
-            "/r:" + shipped,
         ]
+        + ["/r:" + reference for reference in shipped]
         + [windows(work / name) for name in manifest["runtime"]]
         + [windows(generated)]
     )
     return generator, compiler
 
 
-def generate_projections(  # pylint: disable=too-many-locals
-    metadata, output, wine, work, manifest
-) -> set:
-    """Compile the unpacked tooling in work, then project each component into output."""
-    if wine is None:
-        raise InstallError(
-            "Install Wine Mono or set WINE before generating component projections."
-        )
-    mono = mono_directory(wine)
-    cecils = list((mono / "gac/Mono.Cecil").glob("0.11.*__*/Mono.Cecil.dll"))
-    if len(cecils) != 1:
-        raise InstallError(f"Cannot identify Mono.Cecil 0.11 in {mono}.")
-    shutil.copyfile(cecils[0], work / "Mono.Cecil.dll")
-    env = dict(os.environ, WINEDEBUG="-all", MVK_CONFIG_LOG_LEVEL="0")
-    env.setdefault("WINEPREFIX", str(work / "wine-prefix"))
-    for name in ("MONO_PATH", "MONO_ENV_OPTIONS", "WINE_MONO_AOT", "WINEDLLOVERRIDES"):
-        env.pop(name, None)
+class Tools:  # pylint: disable=too-few-public-methods
+    """The unpacked generator, compiled once per install with this Wine's Mono."""
 
-    def run(arguments):
+    def __init__(self, wine, work, manifest):
+        if wine is None:
+            raise InstallError(
+                "Install Wine Mono or set WINE before generating component projections."
+            )
+        self.wine, self.work = wine, work
+        mono = mono_directory(wine)
+        cecils = list((mono / "gac/Mono.Cecil").glob("0.11.*__*/Mono.Cecil.dll"))
+        if len(cecils) != 1:
+            raise InstallError(f"Cannot identify Mono.Cecil 0.11 in {mono}.")
+        self.env = dict(os.environ, WINEDEBUG="-all", MVK_CONFIG_LOG_LEVEL="0")
+        self.env.setdefault("WINEPREFIX", str(work / "wine-prefix"))
+        for name in (
+            "MONO_PATH",
+            "MONO_ENV_OPTIONS",
+            "WINE_MONO_AOT",
+            "WINEDLLOVERRIDES",
+        ):
+            self.env.pop(name, None)
+        self.compiler = [
+            self.windows(mono / "4.5/mcs.exe"),
+            "/nologo",
+            "/noconfig",
+            "/nostdlib+",
+            "/warnaserror+",
+            "/langversion:5",
+            "/platform:x86",
+        ] + [
+            "/r:" + self.windows(mono / "4.8-api" / name)
+            for name in (
+                "mscorlib.dll",
+                "System.dll",
+                "System.Core.dll",
+                "System.Xml.dll",
+            )
+        ]
+        if not (work / "generator.exe").is_file():
+            shutil.copyfile(cecils[0], work / "Mono.Cecil.dll")
+            self.run(
+                self.compiler
+                + [
+                    "/out:" + self.windows(work / "generator.exe"),
+                    "/r:" + self.windows(work / "Mono.Cecil.dll"),
+                ]
+                + [self.windows(work / name) for name in manifest["generator"]]
+            )
+
+    def run(self, arguments):
+        """Run a Wine command in work; its output, or ComponentToolFailure."""
         try:
             # A Wine service can inherit a stdout pipe past the tool's exit.
             # A file lets us wait for the tool itself and retain its diagnostics.
@@ -252,9 +343,9 @@ def generate_projections(  # pylint: disable=too-many-locals
                 ) as diagnostics,
             ):
                 result = subprocess.run(
-                    [str(wine), *arguments],
-                    cwd=work,
-                    env=env,
+                    [str(self.wine), *arguments],
+                    cwd=self.work,
+                    env=self.env,
                     stdout=log,
                     stderr=diagnostics,
                     timeout=180,
@@ -272,36 +363,159 @@ def generate_projections(  # pylint: disable=too-many-locals
             raise ComponentToolFailure(text + errors, result.returncode)
         return text.strip()
 
-    def windows(path):
-        return run(["winepath", "-w", str(path)])
+    def windows(self, path):
+        """The Wine path of a host path."""
+        return self.run(["winepath", "-w", str(path)])
 
-    compiler = [
-        windows(mono / "4.5/mcs.exe"),
-        "/nologo",
-        "/noconfig",
-        "/nostdlib+",
-        "/warnaserror+",
-        "/langversion:5",
-        "/platform:x86",
-    ] + [
-        "/r:" + windows(mono / "4.8-api" / name)
-        for name in ("mscorlib.dll", "System.dll", "System.Core.dll", "System.Xml.dll")
-    ]
-    run(
-        compiler
-        + [
-            "/out:" + windows(work / "generator.exe"),
-            "/r:" + windows(work / "Mono.Cecil.dll"),
-        ]
-        + [windows(work / name) for name in manifest["generator"]]
-    )
+    def generator(self, *arguments):
+        """Run the compiled generator."""
+        return self.run([self.windows(self.work / "generator.exe"), *arguments])
+
+
+def generate_projections(metadata, output, wine, work, manifest) -> set:
+    """Compile the unpacked tooling in work, then project each component into output."""
+    tools = Tools(wine, work, manifest)
+    depends = dict(dependency_order(metadata))
 
     def project(source):
-        generate, build = component_commands(windows, work, source, manifest)
-        run(generate)
-        run(compiler + ["/out:" + windows(output / (source.stem + ".dll"))] + build)
+        references = [
+            output / (other.stem + ".dll")
+            for other in depends[source]
+            if (output / (other.stem + ".dll")).is_file()
+        ]
+        generate, build = component_commands(
+            tools.windows, work, source, manifest, references
+        )
+        tools.run(generate)
+        tools.run(
+            tools.compiler
+            + ["/out:" + tools.windows(output / (source.stem + ".dll"))]
+            + build
+        )
 
-    return project_each(metadata, output, project)
+    return project_each(list(depends), output, project)
+
+
+def discover_managed_components(game: Path) -> List[Path]:
+    """The .winmd of each C# component CLRHost.dll serves: its classes' namespace."""
+    root = game.resolve()
+    try:
+        manifest = ElementTree.parse(game / "AppxManifest.xml")
+    except (OSError, ElementTree.ParseError) as error:
+        raise InstallError(f"Cannot read component manifest: {error}") from error
+    found = {}
+    for server in manifest.iter():
+        if local_name(server) != "InProcessServer":
+            continue
+        paths = [e.text or "" for e in server if local_name(e) == "Path"]
+        if (
+            len(paths) != 1
+            or PureWindowsPath(paths[0]).name.casefold() != "clrhost.dll"
+        ):
+            continue
+        for activatable in server:
+            if local_name(activatable) != "ActivatableClass":
+                continue
+            parts = activatable.get("ActivatableClassId", "").split(".")
+            # Windows looks up the longest namespace with a .winmd beside the game.
+            for length in range(len(parts) - 1, 0, -1):
+                name = ".".join(parts[:length]) + ".winmd"
+                if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9.]*", name):
+                    break
+                metadata = package_path(root, (name,))
+                if metadata is not None and metadata.is_file():
+                    found[metadata.stem.casefold()] = metadata
+                    break
+    return sorted(found.values())
+
+
+def convert_managed_components(metadata, output, tools) -> set:
+    """Convert each C# component into the assembly Mono loads; skip, by name, failures."""
+
+    def convert(source):
+        tools.generator(
+            "--managed-winmd",
+            tools.windows(source),
+            tools.windows(output / (source.stem + ".dll")),
+        )
+
+    return project_each(metadata, output, convert)
+
+
+def unity_engine(game: Path) -> Optional[Path]:
+    """The package's managed UnityEngine.dll, if it ships one."""
+    source = package_path(game.resolve(), ("UnityEngine.dll",))
+    if source is None or not source.is_file() or not pe_info(source).managed:
+        return None
+    return source
+
+
+def normalize_unity_type_map(source: Path, tools) -> Optional[tuple]:
+    """A Mono copy of Unity 5's UnityEngine.dll type table, as (path, identity)."""
+    target = tools.work / "unity-type-map" / "UnityEngine.dll"
+    target.parent.mkdir(exist_ok=True)
+    try:
+        text = tools.generator(
+            "--normalize-unity-type-map",
+            tools.windows(source),
+            tools.windows(target),
+        )
+    except ComponentToolFailure as error:
+        print(
+            "Warning: UnityEngine.dll keeps its WinRT type table; "
+            f"the game may fail to start under Mono: {error.reason}"
+        )
+        return None
+    identity = next(
+        (
+            line[len("NORMALIZED:") :].strip()
+            for line in text.splitlines()
+            if line.startswith("NORMALIZED:")
+        ),
+        None,
+    )
+    if not target.is_file() or not identity:
+        return None
+    return target, identity
+
+
+def file_sha256(path: Path) -> str:
+    """The lowercase SHA-256 of a file, as the host compares them."""
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def publish_runtime_override(source: Path, destination: Path, override) -> None:
+    """Stage UnityEngine.dll's Mono copy and record it beside other overrides."""
+    path, identity = override
+    manifest = destination / "runtime-overrides.xml"
+    try:
+        document = (
+            ElementTree.parse(manifest)
+            if manifest.is_file()
+            else ElementTree.ElementTree(ElementTree.Element("RuntimeOverrides"))
+        )
+    except ElementTree.ParseError as error:
+        raise InstallError(f"Cannot read {manifest}: {error}") from error
+    root = document.getroot()
+    if root.tag != "RuntimeOverrides":
+        raise InstallError(f"Invalid runtime override manifest: {manifest}")
+    for entry in root.findall("Assembly"):
+        if entry.get("Name") == "UnityEngine.dll":
+            root.remove(entry)
+    folder = destination / "runtime-overrides"
+    folder.mkdir(exist_ok=True)
+    replace_file(path, folder / "UnityEngine.dll")
+    ElementTree.SubElement(
+        root,
+        "Assembly",
+        Name="UnityEngine.dll",
+        Identity=identity,
+        SourceSha256=file_sha256(source),
+        Sha256=file_sha256(folder / "UnityEngine.dll"),
+    )
+    staged = manifest.with_suffix(".xml.tmp")
+    document.write(staged, encoding="utf-8", xml_declaration=True)
+    os.replace(staged, manifest)
 
 
 def staged_record(destination: Path) -> dict:
@@ -312,11 +526,18 @@ def staged_record(destination: Path) -> dict:
         return {}
 
 
+def runtime_assemblies(work: Path) -> tuple:
+    """The prebuilt assemblies staged beside the game: those these tools ship."""
+    return RUNTIME_ASSEMBLIES + (
+        (XAML_FACADE,) if (work / XAML_FACADE).is_file() else ()
+    )
+
+
 def record_staged(destination: Path, work: Path) -> None:
     """Remember what this install staged, so a reinstall may replace it."""
     digests = {
         name: hashlib.sha256((work / name).read_bytes()).hexdigest()
-        for name in RUNTIME_ASSEMBLIES
+        for name in runtime_assemblies(work)
     }
     (destination / STAGED_RECORD).write_text(json.dumps(digests, sort_keys=True))
 
@@ -329,6 +550,28 @@ def stageable(game: Path, name: str, data: bytes, record: dict) -> None:
     current = existing.read_bytes()
     if current != data and hashlib.sha256(current).hexdigest() != record.get(name):
         raise InstallError(f"Prebuilt {name} conflicts with package file {existing}.")
+
+
+def prepare_mono_copies(game: Path, staged: Path, toolchain, expected: set):
+    """Convert C# components into staged and normalize Unity 5's type table.
+
+    Adds the converted assemblies to expected; returns the UnityEngine.dll
+    override as (source, (copy, identity)), or None.
+    """
+    managed = discover_managed_components(game)
+    unity = unity_engine(game)
+    if not managed and not unity:
+        return None
+    tools = Tools(*toolchain)
+    names = {source.stem + ".dll" for source in managed}
+    if names & expected:
+        raise InstallError(
+            "A C# component shares its name with a native component: "
+            + ", ".join(sorted(names & expected))
+        )
+    expected |= names - convert_managed_components(managed, staged, tools)
+    override = normalize_unity_type_map(unity, tools) if unity else None
+    return (unity, override) if override else None
 
 
 def install_managed_runtime(
@@ -357,7 +600,7 @@ def install_managed_runtime(
                 "These projection tools are too old for managed games: they ship no "
                 "prebuilt Windows.dll. Install with a newer appx-portable release."
             )
-        for name in RUNTIME_ASSEMBLIES:
+        for name in runtime_assemblies(work):
             stageable(
                 game, name, (work / name).read_bytes(), staged_record(destination)
             )
@@ -368,6 +611,7 @@ def install_managed_runtime(
             else set()
         )
         expected = {source.stem + ".dll" for source in metadata} - skipped
+        override = prepare_mono_copies(game, staged, (wine, work, manifest), expected)
         if {p.name for p in staged.iterdir()} != expected:
             raise InstallError(
                 "Component projection tool did not produce the expected assemblies."
@@ -377,6 +621,8 @@ def install_managed_runtime(
             replace_file(
                 staged / name if name in expected else work / name, destination / name
             )
-        for name in RUNTIME_ASSEMBLIES:
+        if override:
+            publish_runtime_override(override[0], destination, override[1])
+        for name in runtime_assemblies(work):
             replace_file(work / name, game / name)
         record_staged(destination, work)

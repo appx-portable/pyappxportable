@@ -9,6 +9,7 @@ import zipfile
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+from xml.etree import ElementTree
 
 from pyappxportable import components, downloads
 from pyappxportable.errors import InstallError
@@ -70,6 +71,31 @@ class ComponentTests(unittest.TestCase):
             components, "pe_info", return_value=SimpleNamespace(managed=True)
         ):
             self.assertEqual(components.discover_components(self.game), [])
+
+    def test_discovers_unlisted_interface_only_components(self):
+        native = self.component("BridgeInterface.dll")
+        self.component("Listed.dll")
+        self.manifest(["Listed.dll"])
+        managed = self.game / "WinRTBridge.winmd"
+        managed.write_bytes(b"csharp component, no native server")
+        self.assertEqual(
+            [p.name for p in self.discover()],
+            ["BridgeInterface.winmd", "Listed.winmd"],
+        )
+        self.assertEqual(native.read_bytes(), b"native unchanged")
+
+    def test_components_follow_the_ones_they_reference(self):
+        bridge = self.game / "BridgeInterface.winmd"
+        bridge.write_bytes(b"\0BridgeInterface\0")
+        player = self.game / "UnityPlayer.winmd"
+        player.write_bytes(b"\0UnityPlayer\0BridgeInterface\0")
+        self.assertEqual(
+            components.dependency_order([player, bridge]),
+            [(bridge, []), (player, [bridge])],
+        )
+        bridge.write_bytes(b"\0UnityPlayer\0")
+        with self.assertRaisesRegex(InstallError, "cycle"):
+            components.dependency_order([player, bridge])
 
     def test_rejects_manifest_paths_outside_package(self):
         for path in (
@@ -191,6 +217,18 @@ class ComponentTests(unittest.TestCase):
         )
         self.assertEqual(generator[:2], ["W:generator.exe", "--component"])
         self.assertEqual(generator[-2:], ["--reference", "W:Windows.dll"])
+        generator, compiler = components.component_commands(
+            lambda p: "W:" + p.name,
+            work,
+            Path("/game/UnityPlayer.winmd"),
+            {"runtime": ["runtime.cs"]},
+            [Path("/out/BridgeInterface.dll")],
+        )
+        self.assertEqual(
+            generator[-4:],
+            ["--reference", "W:Windows.dll", "--reference", "W:BridgeInterface.dll"],
+        )
+        self.assertIn("/r:W:BridgeInterface.dll", compiler)
         for flag in (
             "/define:APPX_PORTABLE_INTEROP",
             "/r:W:AppxPortable.WinRT.Interop.dll",
@@ -244,6 +282,98 @@ class ComponentTests(unittest.TestCase):
         self.assertEqual(
             sorted(p.name for p in (self.game / "appx-projections").iterdir()),
             ["AppxPortable.WinRT.Interop.dll", "Example.dll", components.STAGED_RECORD],
+        )
+
+    def clrhost(self, classes):
+        server = "".join(
+            f'<ActivatableClass ActivatableClassId="{c}"/>' for c in classes
+        )
+        (self.game / "AppxManifest.xml").write_text(
+            '<Package xmlns="urn:test"><Extensions>'
+            '<Extension Category="windows.activatableClass.inProcessServer">'
+            f"<InProcessServer><Path>CLRHost.dll</Path>{server}</InProcessServer>"
+            "</Extension></Extensions></Package>"
+        )
+
+    def test_discovers_csharp_components_by_longest_namespace(self):
+        for name in ("WinRTBridge.winmd", "Flurry.winmd", "Flurry.Models.winmd"):
+            (self.game / name).write_bytes(b"metadata")
+        self.clrhost(
+            [
+                "WinRTBridge.ObjectInstantiation",
+                "WinRTBridge.TypeInformation",
+                "Flurry.Models.Parameter",
+                "Missing.Thing",
+            ]
+        )
+        self.assertEqual(
+            [p.name for p in components.discover_managed_components(self.game)],
+            ["Flurry.Models.winmd", "WinRTBridge.winmd"],
+        )
+
+    def install_managed(self, convert, unity=None, normalized=None):
+        (self.game / "WinRTBridge.winmd").write_bytes(b"metadata")
+        self.clrhost(["WinRTBridge.ObjectInstantiation"])
+        identity = "UnityEngine, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null"
+        with (
+            mock.patch.object(components, "Tools"),
+            mock.patch.object(
+                components, "convert_managed_components", side_effect=convert
+            ),
+            mock.patch.object(components, "unity_engine", return_value=unity),
+            mock.patch.object(
+                components,
+                "normalize_unity_type_map",
+                return_value=(normalized, identity) if normalized else None,
+            ),
+        ):
+            self.install()
+
+    @staticmethod
+    def converted(_metadata, output, _tools):
+        (output / "WinRTBridge.dll").write_bytes(b"converted")
+        return set()
+
+    def test_csharp_components_are_published_as_projections(self):
+        self.install_managed(self.converted)
+        projected = self.game / "appx-projections"
+        self.assertEqual((projected / "WinRTBridge.dll").read_bytes(), b"converted")
+        self.assertEqual((self.game / "WinRTBridge.winmd").read_bytes(), b"metadata")
+        self.assertFalse((projected / "runtime-overrides.xml").exists())
+
+    def test_unconvertible_csharp_component_is_skipped(self):
+        self.install_managed(lambda *_args: {"WinRTBridge.dll"})
+        self.assertFalse((self.game / "appx-projections/WinRTBridge.dll").exists())
+
+    def test_unity_type_table_override_keeps_other_overrides(self):
+        unity = self.game / "UnityEngine.dll"
+        unity.write_bytes(b"original unity")
+        normalized = self.game.parent / "normalized.dll"
+        normalized.write_bytes(b"mono unity")
+        projected = self.game / "appx-projections"
+        projected.mkdir()
+        (projected / "runtime-overrides.xml").write_text(
+            '<RuntimeOverrides><Assembly Name="SharpDX.dll" Sha256="x"/>'
+            '<Assembly Name="UnityEngine.dll" Sha256="stale"/></RuntimeOverrides>'
+        )
+        self.install_managed(self.converted, unity=unity, normalized=normalized)
+        self.assertEqual(
+            (projected / "runtime-overrides/UnityEngine.dll").read_bytes(),
+            b"mono unity",
+        )
+        self.assertEqual(unity.read_bytes(), b"original unity")
+        entries = {
+            e.get("Name"): e
+            for e in ElementTree.parse(projected / "runtime-overrides.xml").getroot()
+        }
+        self.assertEqual(sorted(entries), ["SharpDX.dll", "UnityEngine.dll"])
+        self.assertEqual(
+            entries["UnityEngine.dll"].get("SourceSha256"),
+            hashlib.sha256(b"original unity").hexdigest(),
+        )
+        self.assertEqual(
+            entries["UnityEngine.dll"].get("Sha256"),
+            hashlib.sha256(b"mono unity").hexdigest(),
         )
 
     def test_release_tools_are_verified_against_published_checksum(self):
@@ -310,7 +440,8 @@ class ComponentTests(unittest.TestCase):
             manifest["interop"] = ["interop.cs"]
             files["interop.cs"] = b"shared contract"
         if schema >= 3:
-            manifest["prebuilt"] = sorted(self.prebuilt)
+            # The release packager keeps its own order, which need not be sorted.
+            manifest["prebuilt"] = sorted(self.prebuilt, reverse=True)
             files.update(self.prebuilt)
         manifest["sha256"] = {
             name: hashlib.sha256(data).hexdigest() for name, data in files.items()
@@ -336,8 +467,28 @@ class ComponentTests(unittest.TestCase):
 
     def test_reads_prebuilt_assemblies_from_new_bundle(self):
         manifest = components.unpack_tools(self.bundle(3), self.game)
-        self.assertEqual(manifest["prebuilt"], sorted(self.prebuilt))
+        self.assertEqual(sorted(manifest["prebuilt"]), sorted(self.prebuilt))
         self.assertEqual((self.game / "Windows.dll").read_bytes(), b"windows")
+
+    def test_xaml_facade_from_current_bundle_is_staged_beside_the_game(self):
+        self.manifest([])
+        facade = {components.XAML_FACADE: b"xaml structs"}
+        with mock.patch.object(self, "prebuilt", {**self.prebuilt, **facade}):
+            self.install()
+        self.assertEqual(
+            (self.game / components.XAML_FACADE).read_bytes(), b"xaml structs"
+        )
+        record = json.loads(
+            (self.game / "appx-projections" / components.STAGED_RECORD).read_text()
+        )
+        self.assertIn(components.XAML_FACADE, record)
+
+    def test_unknown_prebuilt_assembly_is_refused(self):
+        with mock.patch.object(
+            self, "prebuilt", {**self.prebuilt, "Unexpected.dll": b"x"}
+        ):
+            with self.assertRaisesRegex(InstallError, "do not match its schema"):
+                components.unpack_tools(self.bundle(3), self.game)
 
     def test_tampered_prebuilt_assembly_is_refused(self):
         with self.assertRaisesRegex(InstallError, "digest mismatch: Windows.dll"):
