@@ -28,8 +28,8 @@ python -m pyappxportable --help
 
 | Option                           | Purpose                                                         |
 | -------------------------------- | --------------------------------------------------------------- |
-| `--version` | Show the installed pyappxportable version |
-| `--no-update-check` | Skip the background PyPI update check |
+| `--version`                      | Show the installed pyappxportable version                       |
+| `--no-update-check`              | Skip the background PyPI update check                           |
 | `--dest FOLDER`                  | Destination; defaults beside the source, using its package name |
 | `--dependencies PATH`            | VCLibs or .NET Native package/folder; repeat for several        |
 | `--build FOLDER`                 | Use locally built runtime DLLs                                  |
@@ -64,7 +64,38 @@ Upgrade the installer with `python -m pip install --upgrade pyappxportable`. Run
 
 The CLI checks PyPI in the background at most once a day. When a newer compatible stable release is available, it prints an upgrade command after the installer finishes, never while a question is on screen. Checks never install updates or delay startup; offline failures stay silent. Use `--no-update-check` or set `PYAPPXPORTABLE_NO_UPDATE_CHECK=1` to disable them. `--help`, `--version`, and Python API calls do not check for updates. Use `pyappxportable --version` to show the installed package version.
 
+For managed x86 games on Apple Silicon, runtime releases that include
+`appx-portable-wine-clr-macos.tar.xz` use a patched Wine runtime. The installer
+checks the release asset SHA-256 and the bundled CPU module, then caches it in
+`~/Library/Application Support/appx-portable/wine/<archive-sha256>/`. The launcher
+selects that Wine executable and a game-local `.wine-prefix/<runtime-identity>`.
+Set `WINE` to select another engine or `WINEPREFIX` to use an existing prefix;
+the pinned engine refuses a prefix that retains a different WoW64 CPU module.
+Older releases without this asset and local `--build` installs without a
+`--release` tag keep the usual Wine lookup. This patch fixes CLR startup only;
+managed games still need WinRT projection and XAML support.
+
 On macOS, the installer can set up Wine Devel, Rosetta 2, and GStreamer. Rosetta and GStreamer require administrator authorization; `--yes` prints instructions for those steps. See the [installer guide](https://github.com/appx-portable/appx-portable/blob/main/docs/installer.md) and [game compatibility](https://github.com/appx-portable/appx-portable/blob/main/docs/compatibility.md).
+
+Managed Wine installs also discover native WinRT components registered in the
+package manifest and generate their managed projections at install time. Runtime
+releases must include `appx-portable-winrt-tools.zip`; with `--build`, place that
+ZIP in the build folder (create it with Appx Portable's
+`scripts/package-winrt-tools.py --output BUILD/appx-portable-winrt-tools.zip`).
+The selected Wine installation must provide one Wine Mono compiler, .NET 4.8
+reference set, and Mono.Cecil 0.11. Generated assemblies live in
+`appx-projections/`; the original native component DLLs remain in place.
+
+This currently supports default activation, scalar/string methods, input byte
+arrays and custom callbacks. Prepared external class/enum projections are read from the local build
+folder's `projection-references/` directory. They must be generated with Appx
+Portable's `--interop` mode; the installer compiles the shared handle contract and
+stages those dependencies with the components. Reference DLL filenames and
+assembly identities must match. References conflicting with package DLLs are
+refused. External interfaces/structs and other unsupported signatures fail with
+a named diagnostic. SDK-based reference generation remains a build step. Windows installations keep the CLR's native
+WinRT projection path. Neither SDK metadata nor compiler/Cecil tools are copied
+to the game directory.
 
 ## Python API
 
